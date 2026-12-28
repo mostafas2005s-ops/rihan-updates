@@ -28,7 +28,12 @@ jobs:
           set -e
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
-          AJAR=$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)
+          if [ -f "$SDK/platforms/android-34/android.jar" ]; then
+            AJAR="$SDK/platforms/android-34/android.jar"
+          else
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" >/dev/null 2>&1 || true
+            AJAR=$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)
+          fi
           echo "build-tools: $BT"
           APP="$PWD/app"
           OUT=/tmp/out; rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/gen" "$OUT/dex" dist
