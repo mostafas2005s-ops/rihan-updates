@@ -1,0 +1,85 @@
+name: release
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: restore the source
+        run: |
+          cat rihan-src.zip.part-* > /tmp/src.zip
+          mkdir -p app && cd app && unzip -q /tmp/src.zip && cd ..
+          grep -m1 versionName app/AndroidManifest.xml
+
+      - name: build, sign and verify
+        id: build
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
+          AJAR=$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)
+          echo "build-tools: $BT"
+          APP="$PWD/app"
+          OUT=/tmp/out; rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/gen" "$OUT/dex" dist
+          VCODE=$(grep -o 'versionCode="[0-9]*"' "$APP/AndroidManifest.xml" | grep -o '[0-9]*')
+          VNAME=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | head -1 | cut -d'"' -f2)
+          echo "version $VNAME ($VCODE)"
+          "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/res.zip"
+          "$BT/aapt2" link -o "$OUT/base.apk" -I "$AJAR" \
+            --manifest "$APP/AndroidManifest.xml" --java "$OUT/gen" \
+            --min-sdk-version 23 --target-sdk-version 34 \
+            --version-code "$VCODE" --version-name "$VNAME" \
+            -A "$APP/assets" "$OUT/res.zip"
+          find "$APP/java" "$OUT/gen" -name '*.java' > "$OUT/srcs.txt"
+          javac -encoding UTF-8 -source 8 -target 8 -nowarn -classpath "$AJAR" -d "$OUT/classes" @"$OUT/srcs.txt"
+          "$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+          (cd "$OUT/dex" && zip -q -X "$OUT/base.apk" classes.dex)
+          "$BT/zipalign" -f -p 4 "$OUT/base.apk" "$OUT/aligned.apk"
+          echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > /tmp/keystore.jks
+          "$BT/apksigner" sign --ks /tmp/keystore.jks \
+            --ks-pass "pass:${{ secrets.KEYSTORE_PASS }}" \
+            --key-pass "pass:${{ secrets.KEYSTORE_PASS }}" \
+            --out dist/rihan.apk "$OUT/aligned.apk"
+          "$BT/apksigner" verify --print-certs dist/rihan.apk | head -4
+          echo "vname=$VNAME" >> "$GITHUB_OUTPUT"
+          echo "vcode=$VCODE" >> "$GITHUB_OUTPUT"
+
+      - name: write the manifest
+        run: |
+          set -e
+          SHA=$(sha256sum dist/rihan.apk | cut -d' ' -f1)
+          SIZE=$(stat -c %s dist/rihan.apk)
+          NOTES=$(tr '\n' ' ' < release-notes.txt | sed 's/  */ /g')
+          jq -n --indent 1 \
+            --argjson versionCode "${{ steps.build.outputs.vcode }}" \
+            --arg versionName "${{ steps.build.outputs.vname }}" \
+            --arg apkUrl "https://github.com/${{ github.repository }}/releases/latest/download/rihan.apk" \
+            --arg sha256 "$SHA" \
+            --argjson size "$SIZE" \
+            --arg notes "$NOTES" \
+            '{versionCode:$versionCode, versionName:$versionName, apkUrl:$apkUrl, sha256:$sha256, size:$size, notes:$notes}' \
+            > dist/manifest.json
+          cat dist/manifest.json
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          VNAME="${{ steps.build.outputs.vname }}"
+          gh release delete "v$VNAME" --yes --cleanup-tag || true
+          gh release create "v$VNAME" dist/rihan.apk dist/manifest.json \
+            --title "rihan $VNAME" \
+            --notes-file release-notes.txt \
+            --latest
